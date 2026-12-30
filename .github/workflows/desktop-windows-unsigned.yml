@@ -96,6 +96,10 @@ jobs:
         run: pnpm run package:desktop:win:x64:unsigned --check
 
       - name: Build the installer
+        # MSVC 14.52 (VS 2026) turns the deprecated <experimental/coroutine> header into a hard
+        # error; the LibreOffice Kit frame-forwarding SDK still includes it, so silence it here.
+        env:
+          CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
         run: pnpm run package:desktop:win:x64:unsigned
 
       - name: Collect installers
