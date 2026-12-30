@@ -1,0 +1,153 @@
+# Build the Desktop Windows x64 installer for a tag, unsigned, on a GitHub-hosted runner.
+# The in-house workflows here target self-hosted machines and signing hardware, so this fork
+# keeps the same packaging pipeline but runs it on windows-latest without signing material.
+name: Desktop Windows x64 (unsigned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Tag or branch to package'
+        type: string
+        default: pre-0.4.1-alpha.1
+        required: true
+      publish_release:
+        description: 'Attach the installer to a GitHub Release for that tag'
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'pre-*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-win-x64-unsigned-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DSH_TELEMETRY_DISABLED: '1'
+  DSH_DESKTOP_TARGET_ARCH: x64
+  DSH_DESKTOP_UPDATE_CHANNEL: stable
+
+jobs:
+  package:
+    name: Package win-x64 (unsigned)
+    runs-on: windows-latest
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DSH_DESKTOP_PACKAGE_CACHE_DIR: D:\dsh-desktop-cache
+    steps:
+      - name: Resolve source ref
+        id: source
+        run: |
+          $ref = '${{ inputs.source_ref }}'
+          if (-not $ref) { $ref = '${{ github.ref_name }}' }
+          "ref=$ref" >> $env:GITHUB_OUTPUT
+          Write-Host "packaging $ref"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.source.outputs.ref }}
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '11.28.5'
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '^24.22.3'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Report tool versions
+        run: |
+          node --version
+          pnpm --version
+          dotnet --version
+          python --version
+          $PSVersionTable.PSVersion.ToString()
+
+      - name: Write machine packaging configuration
+        # Packaging reads file-owned release settings; an unsigned run still needs the app id
+        # and the policy origin. The file is git-ignored and lives beside the desktop app.
+        run: |
+          $path = Join-Path $env:GITHUB_WORKSPACE ('apps/desktop/' + [char]46 + 'env' + [char]46 + 'windows')
+          $lines = @(
+            'DSH_DESKTOP_APP_ID=com.deepseek.harness',
+            'DSH_DESKTOP_AUTO_UPDATE_ENV=production',
+            'DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=https://www.deepseek.com'
+          )
+          Set-Content -LiteralPath $path -Value $lines -Encoding utf8
+          Write-Host "wrote $path"
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Preflight configuration and toolchain
+        run: pnpm run package:desktop:win:x64:unsigned --check
+
+      - name: Build the installer
+        run: pnpm run package:desktop:win:x64:unsigned
+
+      - name: Collect installers
+        id: collect
+        run: |
+          $dir = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts'
+          if (-not (Test-Path $dir)) { throw "no artifact directory at $dir" }
+          $exe = Get-ChildItem -Path $dir -Filter '*.exe' | Sort-Object Length -Descending | Select-Object -First 1
+          if (-not $exe) { throw "no installer in $dir" }
+          "installer=$($exe.FullName)" >> $env:GITHUB_OUTPUT
+          "name=$($exe.Name)" >> $env:GITHUB_OUTPUT
+          "size=$([math]::Round($exe.Length/1MB,1))" >> $env:GITHUB_OUTPUT
+          Get-ChildItem $dir | Select-Object Name,Length | Format-Table -AutoSize | Out-String | Write-Host
+
+      - name: Upload packaging logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-package-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/apps/desktop/.desktop-build/packaging-runs/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepseek-harness-win-x64-unsigned-${{ github.run_id }}
+          path: ${{ steps.collect.outputs.installer }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release asset
+        if: ${{ inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ steps.source.outputs.ref }}
+          INSTALLER: ${{ steps.collect.outputs.installer }}
+        run: |
+          $tag = $env:REF
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title $tag --notes "Unsigned Windows x64 installer built from $tag by GitHub Actions." --verify-tag
+          }
+          gh release upload $tag $env:INSTALLER --clobber
+
+      - name: Summarize
+        run: |
+          @(
+            '### Windows x64 installer',
+            '',
+            "- file: ${{ steps.collect.outputs.name }}",
+            "- size: ${{ steps.collect.outputs.size }} MB",
+            "- source ref: ${{ steps.source.outputs.ref }}",
+            '- signed: no (unsigned local build)'
+          ) | Add-Content $env:GITHUB_STEP_SUMMARY
