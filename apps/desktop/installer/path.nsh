@@ -117,13 +117,16 @@ FunctionEnd
 !macroend
 !insertmacro InstallerValidatePathFunction ""
 
-; A new installation requires an empty directory; updates require the registered executable.
+; Local fork: any writable directory may be used as the installation target. Existing content is
+; overwritten by the extraction in place, so a non-empty or previously used folder is accepted.
+; Define INSTALLER_REQUIRE_EMPTY_DIRECTORY to restore the upstream empty-folder requirement.
 Function InstallerPreflight
     Call InstallerValidatePath
     ${If} $InstallerError != ""
         Return
     ${EndIf}
     StrCpy $INSTDIR $InstallerPath
+    !ifdef INSTALLER_REQUIRE_EMPTY_DIRECTORY
     ReadRegStr $0 HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
     ${If} $0 != $INSTDIR
     ${OrIfNot} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
@@ -139,6 +142,7 @@ Function InstallerPreflight
         ${Loop}
         FindClose $0
     ${EndIf}
+    !endif
     StrCpy $2 $INSTDIR
     ${Do}
         System::Call 'kernel32::GetFileAttributesW(w r2) i.r0'
